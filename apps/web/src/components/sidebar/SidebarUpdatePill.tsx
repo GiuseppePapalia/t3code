@@ -439,13 +439,13 @@ function SidebarUpdateControl() {
     />
   );
 
-  const canShowIdleDesktopUpdate =
+  const canRetryDesktopUpdateCheck =
     isElectron &&
-    state !== null &&
+    state?.status === "error" &&
     getDesktopUpdateDisabledReason(state, updatesDenial, messages) === null;
 
   let control: ReactNode = null;
-  if (canShowIdleDesktopUpdate || showUpdateDetails || showCheckIcon) {
+  if (canRetryDesktopUpdateCheck || showUpdateDetails || showCheckIcon) {
     const statusIcon = (
       <DesktopUpdateStatusIcon
         key={showCheckIcon ? checkAnimationKey : iconStatus}
