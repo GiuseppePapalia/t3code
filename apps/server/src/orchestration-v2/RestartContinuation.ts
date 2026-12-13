@@ -5,6 +5,7 @@ import {
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
   MessageId,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
   type RunId,
   type ThreadId,
@@ -42,6 +43,26 @@ const CONTINUE_PROMPT =
 const MAX_CONTINUATION_CHAIN = 3;
 const CONTINUATION_LOOP_WINDOW_MS = 5 * 60 * 1_000;
 
+type RunPrompt = Pick<OrchestrationV2ConversationMessage, "scheduledTaskId">;
+
+/**
+ * A scheduled run leaves its thread settled, so a thread that was settled before the run was
+ * requested does not end the run. A settle made after the request does, as it does for any run.
+ */
+function scheduledOnSettledThread(
+  thread: Pick<ProjectionRuntimeRecoveryState["thread"], "settledOverride" | "settledAt">,
+  run: Pick<OrchestrationV2Run, "requestedAt">,
+  prompt: RunPrompt | undefined,
+): boolean {
+  return (
+    prompt?.scheduledTaskId !== undefined &&
+    thread.settledOverride === "settled" &&
+    thread.settledAt !== null &&
+    !DateTime.isGreaterThan(thread.settledAt, run.requestedAt)
+  );
+}
+
+/** `prompt` is the source run's own prompt, read when the thread is settled. */
 export function restartContinuationBlocked(
   projection: Pick<
     ProjectionRuntimeRecoveryState,
@@ -50,12 +71,13 @@ export function restartContinuationBlocked(
   source: OrchestrationV2Run,
   now: DateTime.Utc,
   settled: boolean,
+  prompt?: RunPrompt,
 ): boolean {
   const { thread } = projection;
   if (
     thread.archivedAt !== null ||
     thread.deletedAt !== null ||
-    thread.settledOverride === "settled" ||
+    (thread.settledOverride === "settled" && !scheduledOnSettledThread(thread, source, prompt)) ||
     (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
   )
     return true;
@@ -168,7 +190,10 @@ function hasOpenAwaitedWork(
   );
 }
 
-/** Settled runs require a live session so stale crash records cannot wake them. */
+/**
+ * Settled runs require a live session so stale crash records cannot wake them. `prompts` holds
+ * the prompts of runs on a settled thread; see scheduledOnSettledThread.
+ */
 export function restartContinuationRun(
   projection: Pick<
     ProjectionRuntimeRecoveryState,
@@ -181,6 +206,7 @@ export function restartContinuationRun(
     | "turnItems"
   >,
   now: DateTime.Utc,
+  prompts: ReadonlyMap<MessageId, RunPrompt> = new Map(),
 ): OrchestrationV2Run | undefined {
   const run = projection.runs.reduce<OrchestrationV2Run | undefined>(
     (latest, candidate) =>
@@ -196,7 +222,8 @@ export function restartContinuationRun(
     run.status === "starting" && run.restartContinuationOfRunId !== undefined;
   const settled = run.status === "completed" || run.status === "waiting";
   if (run.status !== "running" && !preparedContinuation && !settled) return;
-  if (restartContinuationBlocked(projection, run, now, settled)) return;
+  if (restartContinuationBlocked(projection, run, now, settled, prompts.get(run.userMessageId)))
+    return;
   const liveTurnRequired = !preparedContinuation && !settled;
   if (projection.thread.providerInstanceId !== run.providerInstanceId) return;
   const providerThread = projection.providerThreads.find(
@@ -269,12 +296,19 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       !(
         isRestartContinuationSource(source, projection.providerTurns) ||
         continuationFailedBeforePrompt(source, projection.providerTurns)
-      ) ||
+      )
+    )
+      return;
+    const sourceMessage = (yield* threads.getThreadRecords(input.threadId, ["messages"], {
+      messageIds: [source.userMessageId],
+    })).messages.find((message) => message.id === source.userMessageId);
+    if (
       restartContinuationBlocked(
         projection,
         source,
         yield* DateTime.now,
         isRestartNoteSource(source, projection.providerTurns),
+        sourceMessage,
       )
     )
       return;
@@ -314,9 +348,6 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       return;
     }
     if (yield* restartStopRequested(threads.getThreadRecords, projection.thread, source)) return;
-    const sourceMessage = (yield* threads.getThreadRecords(input.threadId, ["messages"], {
-      messageIds: [source.userMessageId],
-    })).messages.find((message) => message.id === source.userMessageId);
     if (sourceMessage !== undefined && isNativeMaintenanceCommand(sourceMessage)) return;
     const note = restartContinuationNote(
       source,
@@ -357,6 +388,12 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         dispatchMode: { type: "start_immediately" },
         createdBy: "agent",
         creationSource: "server",
+        // The continuation stays the schedule's run: it keeps a settled thread settled, and it
+        // returns the thread only if it reports or fails. A continuation's own prompt carries
+        // the id on to the next one.
+        ...(sourceMessage?.scheduledTaskId === undefined
+          ? {}
+          : { scheduledTaskId: sourceMessage.scheduledTaskId }),
         restartContinuationOfRunId: input.sourceRunId,
       })
       .pipe(
