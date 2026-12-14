@@ -136,14 +136,14 @@ export function ThreadDetailsUsage({
             instanceId={providerInstanceId}
             providers={providers}
           />
-        ) : notice && quotas.length === 0 ? (
+        ) : (notice || resolved?.kind === "stale") && quotas.length === 0 ? (
           <UsageRow
             label={gt({ context: "usage limits row label" })`Limits`}
             fill={null}
             tone={null}
-            value={gt`Unavailable`}
-            description={[notice]}
-            tooltip={<span className="text-foreground">{notice}</span>}
+            value={notice ? gt`Unavailable` : gt`Refresh needed`}
+            description={notice ? [notice] : []}
+            tooltip={notice ? <span className="text-foreground">{notice}</span> : null}
             opensUsage
           />
         ) : null}
@@ -153,7 +153,11 @@ export function ThreadDetailsUsage({
           const label =
             (driver === provider?.driver && !pool && provider?.displayName?.trim()) ||
             (driver ? (providerClients.get(driver)?.label ?? driver) : gt`Usage limits`);
-          const count = pool?.columns.length ?? 1;
+          const count = new Set(
+            group.flatMap(({ window }) =>
+              "members" in window ? window.members.map(({ account }) => account.key) : [],
+            ),
+          ).size;
           const limits = group.map(({ key, window }) => ({
             key,
             reading: limitReading(window, now, showUsed),
